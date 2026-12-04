@@ -1,0 +1,995 @@
+From 231ec151fb472938e78c029aef99188f0dd8f54c Mon Sep 17 00:00:00 2001
+From: SketchScript Contributor <contributor@example.com>
+Date: Fri, 4 Dec 2026 10:57:34 +0000
+Subject: [PATCH 1/5] fix(executor): apply sandbox limits via HostConfig and
+ bound execution
+
+createContainer was given NetworkMode, Memory and AutoRemove at the top
+level of the request body. The Docker Engine API only honours these under
+HostConfig, so the sandbox had no network isolation, memory cap or
+auto-removal.
+
+- Move limits under HostConfig; add MemorySwap, NanoCpus, PidsLimit,
+  CapDrop ALL and no-new-privileges
+- Use prebuilt gcc/rust images for C++ and Rust (apk add can't work with
+  NetworkMode none)
+- Kill the container on timeout and clear the timer on normal exit
+- Demultiplex the Docker stream with modem.demuxStream and cap output
+  at 64 KiB (previous parser assumed one frame per chunk)
+- Report the real exit code instead of inferring success from stderr
+- Cap concurrent executions (MAX_CONCURRENT_EXECUTIONS, default 3)
+- Remove containers that were created but failed to start
+- Look up languages with hasOwnProperty
+---
+ server/src/codeExecutor.js | 196 ++++++++++++++++++++++++-------------
+ 1 file changed, 129 insertions(+), 67 deletions(-)
+
+diff --git a/server/src/codeExecutor.js b/server/src/codeExecutor.js
+index 8bc92f2f..ff3a754e 100644
+--- a/server/src/codeExecutor.js
++++ b/server/src/codeExecutor.js
+@@ -1,52 +1,66 @@
+ const Docker = require('dockerode')
+-const fs = require('fs')
+-const path = require('path')
+-const { v4: uuidv4 } = require('uuid')
+ const tar = require('tar-stream')
+-const { Readable } = require('stream')
++const { Writable } = require('stream')
+ 
+ const docker = new Docker()
+ 
+-// Language configurations (ARM64 compatible)
++// Hard caps so a single run (or a burst of runs) can't exhaust the host
++const MAX_OUTPUT_BYTES = 64 * 1024
++const MAX_CONCURRENT_EXECUTIONS = parseInt(process.env.MAX_CONCURRENT_EXECUTIONS, 10) || 3
++let runningExecutions = 0
++
++// Language configurations (ARM64 compatible).
++// Containers run with NetworkMode 'none', so toolchains must be baked into the image
++// (no `apk add` at run time).
+ const languageConfigs = {
+   javascript: {
+     image: 'node:18-alpine',
+     command: ['node'],
+     filename: 'code.js',
+-    timeout: 30000
++    timeout: 30000,
++    memory: 256
+   },
+   python: {
+     image: 'python:3.11-alpine',
+     command: ['python'],
+     filename: 'code.py',
+-    timeout: 30000
++    timeout: 30000,
++    memory: 256
+   },
+   java: {
+     image: 'amazoncorretto:11-alpine',
+     command: ['sh', '-c', 'javac Main.java && java Main'],
+     filename: 'Main.java',
+-    timeout: 45000
++    timeout: 45000,
++    memory: 512
+   },
+   cpp: {
+-    image: 'alpine:latest',
+-    command: ['sh', '-c', 'apk add --no-cache g++ && g++ -o main code.cpp && ./main'],
++    image: 'gcc:13',
++    command: ['sh', '-c', 'g++ -o main code.cpp && ./main'],
+     filename: 'code.cpp',
+-    timeout: 60000
++    timeout: 60000,
++    memory: 512
+   },
+   go: {
+     image: 'golang:1.21-alpine',
+     command: ['go', 'run'],
+     filename: 'main.go',
+-    timeout: 30000
++    timeout: 30000,
++    memory: 512
+   },
+   rust: {
+-    image: 'alpine:latest',
+-    command: ['sh', '-c', 'apk add --no-cache rust cargo && rustc main.rs && ./main'],
++    image: 'rust:1-alpine',
++    command: ['sh', '-c', 'rustc main.rs && ./main'],
+     filename: 'main.rs',
+-    timeout: 90000
++    timeout: 90000,
++    memory: 512
+   }
+ }
+ 
++function hasLanguage(language) {
++  return Object.prototype.hasOwnProperty.call(languageConfigs, language)
++}
++
+ // Create a tar stream with the code file
+ function createTarStream(filename, code) {
+   const pack = tar.pack()
+@@ -55,105 +69,152 @@ function createTarStream(filename, code) {
+   return pack
+ }
+ 
++// Writable that keeps at most `limit` bytes and remembers whether it truncated
++function createCollector(limit) {
++  const chunks = []
++  let size = 0
++  let truncated = false
++  const stream = new Writable({
++    write(chunk, _encoding, callback) {
++      const room = limit - size
++      if (room > 0) {
++        const slice = chunk.length > room ? chunk.subarray(0, room) : chunk
++        chunks.push(slice)
++        size += slice.length
++        if (slice.length < chunk.length) truncated = true
++      } else {
++        truncated = true
++      }
++      callback()
++    }
++  })
++  stream.getText = () =>
++    Buffer.concat(chunks).toString('utf8').trim() + (truncated ? '\n[output truncated]' : '')
++  return stream
++}
++
+ // Execute code in Docker container
+ async function executeCode(code, language) {
+-  const config = languageConfigs[language]
+-  if (!config) {
++  if (!hasLanguage(language)) {
+     throw new Error(`Unsupported language: ${language}`)
+   }
+ 
++  if (runningExecutions >= MAX_CONCURRENT_EXECUTIONS) {
++    const busy = new Error('Code executor is busy, please try again shortly')
++    busy.status = 429
++    throw busy
++  }
++
++  const config = languageConfigs[language]
+   const startTime = Date.now()
+-  let output = ''
+-  let error = ''
+-  let executionTime = 0
++  let container = null
++  runningExecutions++
+ 
+   try {
+-    // Create tar stream with code
+     const tarStream = createTarStream(config.filename, code)
++    const memoryBytes = config.memory * 1024 * 1024
+ 
+-    // Create container with simpler configuration
+-    const container = await docker.createContainer({
++    // Sandbox limits must live under HostConfig - the Docker API ignores them at the top level.
++    container = await docker.createContainer({
+       Image: config.image,
+       Cmd: [...config.command, config.filename],
+       WorkingDir: '/workspace',
+       AttachStdout: true,
+       AttachStderr: true,
+-      NetworkMode: 'none',
+-      Memory: 128 * 1024 * 1024,
+-      AutoRemove: true,
++      HostConfig: {
++        NetworkMode: 'none',
++        Memory: memoryBytes,
++        MemorySwap: memoryBytes, // no swap
++        NanoCpus: 1e9, // 1 CPU
++        PidsLimit: 128, // fork-bomb guard
++        CapDrop: ['ALL'],
++        SecurityOpt: ['no-new-privileges'],
++        AutoRemove: true
++      }
+     })
+ 
+-    // Put code file into container
+     await container.putArchive(tarStream, { path: '/workspace' })
+ 
+-    // Start container and get stream
+     const stream = await container.attach({
+       stream: true,
+       stdout: true,
+-      stderr: true,
+-      logs: true
++      stderr: true
+     })
+ 
++    const stdout = createCollector(MAX_OUTPUT_BYTES)
++    const stderr = createCollector(MAX_OUTPUT_BYTES)
++    // Properly demultiplexes Docker's framed stream (frames can span or share chunks)
++    container.modem.demuxStream(stream, stdout, stderr)
++
++    // Register the wait before start so the exit code isn't lost to AutoRemove
++    const waitPromise = container.wait({ condition: 'next-exit' }).catch(() => null)
+     await container.start()
+ 
+-    // Collect output with proper parsing
+-    return new Promise((resolve, reject) => {
+-      const chunks = []
+-      const errorChunks = []
++    return await new Promise((resolve) => {
++      let settled = false
++      const finish = (result) => {
++        if (settled) return
++        settled = true
++        clearTimeout(timer)
++        resolve(result)
++      }
+ 
+-      stream.on('data', (chunk) => {
+-        // Docker stream format: first 8 bytes are header
+-        if (chunk.length > 8) {
+-          const header = chunk.readUInt8(0)
+-          const payload = chunk.slice(8)
+-          
+-          if (header === 1) { // stdout
+-            chunks.push(payload)
+-          } else if (header === 2) { // stderr
+-            errorChunks.push(payload)
+-          }
+-        }
+-      })
++      const timer = setTimeout(async () => {
++        await container.kill().catch(() => {})
++        finish({
++          success: false,
++          output: null,
++          error: 'Execution timeout',
++          executionTime: Date.now() - startTime,
++          language,
++          exitCode: -1
++        })
++      }, config.timeout)
+ 
+-      stream.on('end', () => {
+-        executionTime = Date.now() - startTime
+-        output = Buffer.concat(chunks).toString('utf8').trim()
+-        error = Buffer.concat(errorChunks).toString('utf8').trim()
++      stream.on('end', async () => {
++        const waitResult = await waitPromise
++        const exitCode = waitResult && typeof waitResult.StatusCode === 'number' ? waitResult.StatusCode : null
++        const out = stdout.getText()
++        const err = stderr.getText()
++        const success = exitCode === null ? !err : exitCode === 0
+ 
+-        resolve({
+-          success: !error || error.length === 0,
+-          output: output || 'Code executed successfully',
+-          error: error || null,
+-          executionTime,
++        finish({
++          success,
++          output: success ? [out, err].filter(Boolean).join('\n') || 'Code executed successfully' : out || null,
++          error: success ? null : err || `Process exited with code ${exitCode}`,
++          executionTime: Date.now() - startTime,
+           language,
+-          exitCode: 0
++          exitCode: exitCode === null ? 0 : exitCode
+         })
+       })
+ 
+-      // Timeout handling
+-      setTimeout(() => {
+-        resolve({
++      stream.on('error', (streamError) => {
++        finish({
+           success: false,
+           output: null,
+-          error: 'Execution timeout',
++          error: streamError.message,
+           executionTime: Date.now() - startTime,
+           language,
+           exitCode: -1
+         })
+-      }, config.timeout)
++      })
+     })
+-
+   } catch (err) {
+-    executionTime = Date.now() - startTime
+-    
++    // A container that was created but never started is not removed by AutoRemove
++    if (container) {
++      container.remove({ force: true }).catch(() => {})
++    }
++
+     return {
+       success: false,
+       output: null,
+       error: err.message,
+-      executionTime,
++      executionTime: Date.now() - startTime,
+       language,
+       exitCode: -1
+     }
++  } finally {
++    runningExecutions--
+   }
+ }
+ 
+@@ -220,9 +281,10 @@ async function initialize() {
+ 
+ module.exports = {
+   executeCode,
++  hasLanguage,
+   initialize,
+   pullImages,
+   checkDockerAvailability,
+   getSupportedLanguages,
+   languageConfigs
+-} 
+\ No newline at end of file
++}
+-- 
+2.43.0
+
+
+From 1829467ce079d8eee68f86a94f0a735228a89571 Mon Sep 17 00:00:00 2001
+From: SketchScript Contributor <contributor@example.com>
+Date: Fri, 4 Dec 2026 10:58:41 +0000
+Subject: [PATCH 2/5] fix(server): harden WebSocket and API entry points; fix
+ crash on bad language
+
+- /api/execute: `language` was referenced in the catch block but declared
+  inside try, so any failing request (e.g. an unsupported language) threw a
+  ReferenceError inside an async handler and crashed the Node process. Also
+  inherited keys such as "constructor" passed the config lookup and crashed
+  the process via tar-stream. Validate input types, use hasOwnProperty, and
+  declare the destructured body outside try.
+- /api/execute now requires an existing sessionId; executor-busy returns 429
+- WebSocket: anchor path to /(whiteboard|code)-<uuid> so clients can't make
+  y-websocket create arbitrary document names; verify Origin (CORS does not
+  apply to WebSockets; same-host and CORS_ORIGINS are allowed); cap payload
+  at 10 MiB
+- Session data endpoints: whitelist :type (whiteboard|code|output) so keys
+  like __proto__ can't reach the session data object
+- GET /api/sessions/:id: rehydrating from the DB deleted the first key in
+  activeSessions, which is an unrelated session whenever others exist. Add
+  SessionManager.restoreSession and use it instead
+---
+ server/src/server.js         | 69 +++++++++++++++++++++++++-----------
+ server/src/sessionManager.js | 26 ++++++++++++++
+ server/src/wsGuards.js       | 28 +++++++++++++++
+ 3 files changed, 102 insertions(+), 21 deletions(-)
+ create mode 100644 server/src/wsGuards.js
+
+diff --git a/server/src/server.js b/server/src/server.js
+index 063d184d..ed1f8f6a 100644
+--- a/server/src/server.js
++++ b/server/src/server.js
+@@ -11,6 +11,7 @@ const { setupWSConnection } = require('y-websocket/bin/utils')
+ const db = require('./supabase')
+ const codeExecutor = require('./codeExecutor')
+ const sessionManager = require('./sessionManager')
++const { parseWsPath, isAllowedOrigin } = require('./wsGuards')
+ 
+ const app = express()
+ const server = http.createServer(app)
+@@ -34,7 +35,10 @@ app.use(express.json())
+ 
+ // WebSocket Server for Yjs collaboration
+ const wss = new WebSocket.Server({ 
+-  server
++  server,
++  maxPayload: 10 * 1024 * 1024,
++  // Reject cross-site WebSocket hijacking (CORS does not cover WebSockets)
++  verifyClient: ({ origin, req }) => isAllowedOrigin(origin, req.headers.host, corsOrigins)
+ })
+ 
+ // Use centralized session manager
+@@ -46,15 +50,17 @@ wss.on('connection', (ws, req) => {
+   const url = req.url
+   console.log('New Yjs WebSocket connection established:', url)
+   
+-  // Extract session ID from URL path
+-  const pathMatch = url.match(/\/(whiteboard|code)-(.+)/)
+-  if (!pathMatch) {
++  // Only accept exactly /whiteboard-<uuid> or /code-<uuid>. y-websocket uses the
++  // raw URL path as the document name, so a loose match would let a client
++  // create arbitrary documents in server memory.
++  const parsed = parseWsPath(url)
++  if (!parsed) {
+     console.error('Invalid WebSocket path:', url)
+     ws.close(1008, 'Invalid path')
+     return
+   }
+   
+-  const [, mode, sessionId] = pathMatch
++  const { mode, sessionId } = parsed
+   
+   // Validate session exists
+   if (!sessionManager.isValidSession(sessionId)) {
+@@ -119,18 +125,8 @@ app.get('/api/sessions/:sessionId', async (req, res) => {
+         return res.status(404).json({ error: 'Session not found' })
+       }
+       
+-      // Recreate session from database
+-      sessionManager.createSession(dbSession.host_id)
+-      // Update with correct session ID (since createSession generates new ID)
+-      sessionManager.activeSessions.delete(sessionManager.activeSessions.keys().next().value)
+-      sessionManager.activeSessions.set(sessionId, {
+-        id: sessionId,
+-        hostId: dbSession.host_id,
+-        createdAt: new Date(dbSession.created_at),
+-        participants: new Set(),
+-        lastActivity: new Date()
+-      })
+-      session = sessionManager.getSession(sessionId)
++      // Recreate session from database under its original ID
++      session = sessionManager.restoreSession(sessionId, dbSession.host_id, dbSession.created_at)
+     }
+     
+     res.json({
+@@ -146,10 +142,10 @@ app.get('/api/sessions/:sessionId', async (req, res) => {
+ 
+ // Execute code
+ app.post('/api/execute', async (req, res) => {
++  const { code, language, sessionId } = req.body || {}
++
+   try {
+-    const { code, language, sessionId } = req.body
+-    
+-    if (!code || !language) {
++    if (typeof code !== 'string' || typeof language !== 'string' || !code || !language) {
+       return res.status(400).json({ 
+         success: false,
+         error: 'Code and language are required',
+@@ -157,6 +153,25 @@ app.post('/api/execute', async (req, res) => {
+         executionTime: 0
+       })
+     }
++
++    if (!codeExecutor.hasLanguage(language)) {
++      return res.status(400).json({
++        success: false,
++        error: `Unsupported language: ${language}`,
++        output: null,
++        executionTime: 0
++      })
++    }
++
++    // Only run code on behalf of an existing session
++    if (typeof sessionId !== 'string' || !sessionManager.isValidSession(sessionId)) {
++      return res.status(404).json({
++        success: false,
++        error: 'Session not found',
++        output: null,
++        executionTime: 0
++      })
++    }
+     
+     console.log(`Executing ${language} code for session ${sessionId}:`, code.substring(0, 100) + '...')
+     
+@@ -167,7 +182,7 @@ app.post('/api/execute', async (req, res) => {
+     res.json(result)
+   } catch (error) {
+     console.error('Error executing code:', error)
+-    res.status(500).json({ 
++    res.status(error.status || 500).json({ 
+       success: false,
+       error: 'Failed to execute code: ' + error.message,
+       output: null,
+@@ -188,9 +203,17 @@ app.get('/api/sessions/:sessionId/participants', (req, res) => {
+   res.json(sessionManager.getParticipants(sessionId))
+ })
+ 
++// Only these keys may be read/written through the session data endpoints
++// (an arbitrary :type such as __proto__ would otherwise reach the data store)
++const SESSION_DATA_TYPES = new Set(['whiteboard', 'code', 'output'])
++
+ // Get session data (whiteboard/code)
+ app.get('/api/sessions/:sessionId/data/:type', (req, res) => {
+   const { sessionId, type } = req.params
++
++  if (!SESSION_DATA_TYPES.has(type)) {
++    return res.status(400).json({ error: 'Invalid data type' })
++  }
+   
+   if (!sessionManager.isValidSession(sessionId)) {
+     return res.status(404).json({ error: 'Session not found' })
+@@ -204,6 +227,10 @@ app.get('/api/sessions/:sessionId/data/:type', (req, res) => {
+ app.post('/api/sessions/:sessionId/data/:type', (req, res) => {
+   const { sessionId, type } = req.params
+   const data = req.body
++
++  if (!SESSION_DATA_TYPES.has(type)) {
++    return res.status(400).json({ error: 'Invalid data type' })
++  }
+   
+   if (!sessionManager.isValidSession(sessionId)) {
+     return res.status(404).json({ error: 'Session not found' })
+diff --git a/server/src/sessionManager.js b/server/src/sessionManager.js
+index aefcecfd..b6639e25 100644
+--- a/server/src/sessionManager.js
++++ b/server/src/sessionManager.js
+@@ -33,6 +33,32 @@ class SessionManager {
+     return { sessionId, hostId: actualHostId }
+   }
+ 
++  // Rehydrate a session that exists in the database but not in memory,
++  // keeping its original ID (createSession always generates a new one)
++  restoreSession(sessionId, hostId, createdAt = null) {
++    const existing = this.activeSessions.get(sessionId)
++    if (existing) return existing
++
++    const session = {
++      id: sessionId,
++      hostId,
++      createdAt: createdAt ? new Date(createdAt) : new Date(),
++      participants: new Set(),
++      whiteboardData: null,
++      codeData: null,
++      lastActivity: new Date()
++    }
++
++    this.activeSessions.set(sessionId, session)
++    this.sessionData.set(sessionId, {
++      whiteboard: { elements: [], appState: {} },
++      code: { content: '', language: 'javascript' },
++      output: { result: '', error: null, success: true }
++    })
++
++    return session
++  }
++
+   // Get session details
+   getSession(sessionId) {
+     return this.activeSessions.get(sessionId)
+diff --git a/server/src/wsGuards.js b/server/src/wsGuards.js
+new file mode 100644
+index 00000000..696e47b5
+--- /dev/null
++++ b/server/src/wsGuards.js
+@@ -0,0 +1,28 @@
++// Small, dependency-free helpers for validating incoming WebSocket upgrades.
++
++const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
++const WS_PATH_RE = new RegExp(`^/(whiteboard|code)-(${UUID})$`, 'i')
++
++// y-websocket derives the Yjs document name from the raw URL path, so only
++// accept exactly /whiteboard-<uuid> or /code-<uuid> (query string ignored).
++function parseWsPath(url = '') {
++  const pathname = url.split('?')[0]
++  const match = pathname.match(WS_PATH_RE)
++  if (!match) return null
++  return { mode: match[1].toLowerCase(), sessionId: match[2] }
++}
++
++// CORS does not apply to WebSockets, so check the Origin header ourselves.
++// Non-browser clients send no Origin and are allowed; browsers must come from
++// a configured origin or from the same host that serves the app.
++function isAllowedOrigin(origin, host, allowedOrigins) {
++  if (!origin) return true
++  if (allowedOrigins.includes(origin)) return true
++  try {
++    return new URL(origin).host === host
++  } catch {
++    return false
++  }
++}
++
++module.exports = { parseWsPath, isAllowedOrigin }
+-- 
+2.43.0
+
+
+From 65581612dc22ad523f51cf634cb3166d350428f3 Mon Sep 17 00:00:00 2001
+From: SketchScript Contributor <contributor@example.com>
+Date: Fri, 4 Dec 2026 10:59:55 +0000
+Subject: [PATCH 3/5] chore(docker): drop privileged mode and bind executor
+ port to loopback
+
+The code-executor compose service ran with privileged: true and published
+3001 on all interfaces while also mounting the host Docker socket.
+
+- Remove privileged: true
+- Publish 3001 on 127.0.0.1 only
+- Add no-new-privileges and cap_drop ALL
+- Document that the Docker socket mount is root-equivalent on the host
+---
+ docker-compose.yml | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/docker-compose.yml b/docker-compose.yml
+index bf0943d3..61d9842f 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -7,12 +7,17 @@ services:
+       context: ./server/docker/code-executor
+       dockerfile: Dockerfile
+     ports:
+-      - "3001:3001"
++      # Bind to loopback only; don't expose the executor on every interface
++      - "127.0.0.1:3001:3001"
+     volumes:
++      # WARNING: access to the Docker socket is equivalent to root on the host.
+       - /var/run/docker.sock:/var/run/docker.sock
+     networks:
+       - sketchscript_network
+-    privileged: true
++    security_opt:
++      - no-new-privileges:true
++    cap_drop:
++      - ALL
+ 
+ # Removed PostgreSQL service - now using Supabase
+ # postgres:
+-- 
+2.43.0
+
+
+From 9f703aae70c2536cdc28458189491162f6267c67 Mon Sep 17 00:00:00 2001
+From: SketchScript Contributor <contributor@example.com>
+Date: Fri, 4 Dec 2026 10:59:55 +0000
+Subject: [PATCH 4/5] fix(db): enable RLS, revoke anon access, require
+ service_role key
+
+supabase-setup.sql ran GRANT ALL on every table to anon with RLS left
+commented out. Since the anon key is public by design, anyone holding it
+could read, modify or delete all sessions and stored code via the Supabase
+Data API (reproduced on Postgres 16 with Supabase-style roles).
+
+- Enable RLS on sessions, session_participants, code_executions
+- Revoke table/sequence privileges from anon and authenticated; no policies
+- Restrict the cleanup_* maintenance functions to service_role
+- Server now requires SUPABASE_SERVICE_KEY (RLS bypass) instead of silently
+  falling back to the anon key
+- README: document SUPABASE_SERVICE_KEY and fix CORS_ORIGIN -> CORS_ORIGINS
+  (the server reads the plural name)
+
+BREAKING for existing deployments: set SUPABASE_SERVICE_KEY on the server and
+re-run supabase-setup.sql in the Supabase SQL editor.
+---
+ README.md              |  8 ++++----
+ server/src/supabase.js |  6 ++++--
+ supabase-setup.sql     | 35 +++++++++++++----------------------
+ 3 files changed, 21 insertions(+), 28 deletions(-)
+
+diff --git a/README.md b/README.md
+index 282038c1..37bf950a 100644
+--- a/README.md
++++ b/README.md
+@@ -126,12 +126,12 @@ Copy `server/env.example` to `server/.env` and configure:
+ PORT=8000
+ NODE_ENV=development
+ 
+-# Supabase Client Configuration
++# Supabase (server-side only - never expose the service_role key to the client)
+ SUPABASE_URL=your-url
+-SUPABASE_ANON_KEY= your-key
++SUPABASE_SERVICE_KEY=your-service-role-key
+ 
+-# Security
+-CORS_ORIGIN=http://localhost:3000
++# Security (comma-separated list of allowed browser origins)
++CORS_ORIGINS=http://localhost:3000
+ ```
+ 
+ **Client Configuration:**
+diff --git a/server/src/supabase.js b/server/src/supabase.js
+index 11c8e31c..cd30b6e8 100644
+--- a/server/src/supabase.js
++++ b/server/src/supabase.js
+@@ -2,14 +2,16 @@ const { createClient } = require('@supabase/supabase-js')
+ 
+ // Initialize Supabase client
+ const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+-const supabaseKey = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY
++// The backend must use the service_role key: tables have RLS enabled with no
++// anon/authenticated policies (see supabase-setup.sql). Never ship this key to the client.
++const supabaseKey = process.env.SUPABASE_SERVICE_KEY
+ 
+ if (!supabaseUrl) {
+   throw new Error('Missing SUPABASE_URL environment variable')
+ }
+ 
+ if (!supabaseKey) {
+-  throw new Error('Missing SUPABASE_SERVICE_KEY or SUPABASE_ANON_KEY environment variable')
++  throw new Error('Missing SUPABASE_SERVICE_KEY environment variable (the anon key no longer has table access; see supabase-setup.sql)')
+ }
+ 
+ console.log('Initializing Supabase client with URL:', supabaseUrl)
+diff --git a/supabase-setup.sql b/supabase-setup.sql
+index 4322644e..f94c5321 100644
+--- a/supabase-setup.sql
++++ b/supabase-setup.sql
+@@ -98,30 +98,21 @@ BEGIN
+ END;
+ $$ LANGUAGE plpgsql;
+ 
+--- Optional: Enable Row Level Security (RLS) for better security
+--- Uncomment these if you plan to add user authentication later
++-- Row Level Security
++-- The SketchScript backend connects with the service_role key, which bypasses RLS.
++-- With RLS enabled and no policies, the anon and authenticated roles (i.e. anyone
++-- holding the public anon key) get no access through the Supabase Data API.
++-- Add explicit policies here only if you later let browsers query Supabase directly.
++ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
++ALTER TABLE session_participants ENABLE ROW LEVEL SECURITY;
++ALTER TABLE code_executions ENABLE ROW LEVEL SECURITY;
+ 
+--- ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+--- ALTER TABLE session_participants ENABLE ROW LEVEL SECURITY;
+--- ALTER TABLE code_executions ENABLE ROW LEVEL SECURITY;
++REVOKE ALL ON sessions, session_participants, code_executions FROM anon, authenticated;
++REVOKE ALL ON SEQUENCE session_participants_id_seq, code_executions_id_seq FROM anon, authenticated;
+ 
+--- Example RLS policies (uncomment when adding auth)
+--- CREATE POLICY "Users can view sessions they participate in" 
+--- ON sessions FOR SELECT 
+--- USING (auth.uid() = host_id OR id IN (
+---   SELECT session_id FROM session_participants WHERE user_id = auth.uid()::text
+--- ));
+-
+--- CREATE POLICY "Users can update their own sessions"
+--- ON sessions FOR UPDATE
+--- USING (auth.uid() = host_id);
+-
+--- Grant permissions for anon users (for now, since no auth system)
+--- In production, you'd want to restrict these based on authentication
+-GRANT ALL ON sessions TO anon;
+-GRANT ALL ON session_participants TO anon;
+-GRANT ALL ON code_executions TO anon;
+-GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO anon;
++-- Maintenance functions are not meant to be callable through the public RPC endpoint
++REVOKE EXECUTE ON FUNCTION cleanup_old_sessions(INTEGER), cleanup_inactive_participants(INTEGER) FROM PUBLIC, anon, authenticated;
++GRANT EXECUTE ON FUNCTION cleanup_old_sessions(INTEGER), cleanup_inactive_participants(INTEGER) TO service_role;
+ 
+ -- Insert test data (optional)
+ -- INSERT INTO sessions (id, host_id, name) VALUES 
+-- 
+2.43.0
+
+
+From 627bc7fe2f39fbc064ad839deb163326b9d74b0f Mon Sep 17 00:00:00 2001
+From: SketchScript Contributor <contributor@example.com>
+Date: Fri, 4 Dec 2026 11:00:17 +0000
+Subject: [PATCH 5/5] perf(client): stop dropping/over-serialising whiteboard
+ updates; fix stale language
+
+Whiteboard
+- Skip onChange calls where no element changed (appState-only events such
+  as selection, zoom and pointer movement) by comparing the summed element
+  versions, instead of serialising the whole scene to localStorage on each
+- Replace the 50ms leading throttle, which silently dropped the last change
+  of a burst (so it was never synced to Yjs, localStorage or the server),
+  with a trailing debounce; write localStorage once per burst
+- Remove per-change console.log calls
+- Keep debounce timers in refs instead of window.* globals shared across
+  component instances
+
+CodeEditor
+- The Monaco change handler is registered once on mount and captured the
+  initial language, so every autosave POSTed 'javascript'. Read it from a ref
+- Dispose the change listener and clear the save timer on unmount; use a ref
+  instead of window.codeSaveTimeout
+- Hoist Editor options to a module constant (a new object each render made
+  @monaco-editor/react re-apply options on every render) and drop the
+  duplicate editor.updateOptions call
+---
+ client/src/components/CodeEditor.jsx | 76 ++++++++++++++--------------
+ client/src/components/Whiteboard.jsx | 35 ++++++-------
+ 2 files changed, 56 insertions(+), 55 deletions(-)
+
+diff --git a/client/src/components/CodeEditor.jsx b/client/src/components/CodeEditor.jsx
+index d60a489b..f0426873 100644
+--- a/client/src/components/CodeEditor.jsx
++++ b/client/src/components/CodeEditor.jsx
+@@ -8,13 +8,35 @@ import { Play, Square, FileText, Settings } from 'lucide-react'
+ import { toast } from 'sonner'
+ import config from '@/config'
+ 
++// Defined once so the Editor doesn't re-apply options on every render
++const EDITOR_OPTIONS = {
++  fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
++  fontSize: 14,
++  lineHeight: 1.6,
++  fontLigatures: true,
++  cursorBlinking: 'smooth',
++  cursorSmoothCaretAnimation: true,
++  smoothScrolling: true,
++  minimap: { enabled: false },
++  scrollBeyondLastLine: false,
++  wordWrap: 'on',
++  lineNumbers: 'on',
++  renderLineHighlight: 'gutter',
++  selectOnLineNumbers: true,
++  automaticLayout: true,
++  padding: { top: 16, bottom: 16 },
++}
++
+ const CodeEditorComponent = ({ sessionId }) => {
+   const editorRef = useRef(null)
+   const ydocRef = useRef(null)
+   const providerRef = useRef(null)
+   const bindingRef = useRef(null)
++  const saveTimeoutRef = useRef(null)
++  const changeListenerRef = useRef(null)
+   const [isLoading, setIsLoading] = useState(true)
+   const [language, setLanguage] = useState('javascript')
++  const languageRef = useRef(language)
+   const [isRunning, setIsRunning] = useState(false)
+   const [output, setOutput] = useState('')
+ 
+@@ -27,6 +49,12 @@ const CodeEditorComponent = ({ sessionId }) => {
+     { value: 'rust', label: 'Rust' },
+   ]
+ 
++  // The Monaco change handler is registered once on mount, so it must read the
++  // current language from a ref instead of the stale value it closed over
++  useEffect(() => {
++    languageRef.current = language
++  }, [language])
++
+   useEffect(() => {
+     // Initialize Yjs document and WebSocket provider
+     const ydoc = new Y.Doc()
+@@ -71,6 +99,11 @@ const CodeEditorComponent = ({ sessionId }) => {
+     })
+ 
+     return () => {
++      clearTimeout(saveTimeoutRef.current)
++      if (changeListenerRef.current) {
++        changeListenerRef.current.dispose()
++        changeListenerRef.current = null
++      }
+       if (bindingRef.current) {
+         bindingRef.current.destroy()
+       }
+@@ -140,8 +173,9 @@ const CodeEditorComponent = ({ sessionId }) => {
+       )
+ 
+       // Auto-save code changes
+-      editor.onDidChangeModelContent(() => {
++      changeListenerRef.current = editor.onDidChangeModelContent(() => {
+         const content = editor.getValue()
++        const language = languageRef.current
+         
+         // Save to localStorage immediately for persistence
+         localStorage.setItem(`code-${sessionId}`, JSON.stringify({ 
+@@ -163,30 +197,12 @@ const CodeEditorComponent = ({ sessionId }) => {
+         }
+ 
+         // Debounce server saves
+-        clearTimeout(window.codeSaveTimeout)
+-        window.codeSaveTimeout = setTimeout(saveCodeData, 2000)
++        clearTimeout(saveTimeoutRef.current)
++        saveTimeoutRef.current = setTimeout(saveCodeData, 2000)
+       })
+ 
+       loadSessionData()
+     }
+-
+-    // Configure editor options
+-    editor.updateOptions({
+-      fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
+-      fontSize: 14,
+-      lineHeight: 1.6,
+-      fontLigatures: true,
+-      cursorBlinking: 'smooth',
+-      cursorSmoothCaretAnimation: true,
+-      smoothScrolling: true,
+-      minimap: { enabled: false },
+-      scrollBeyondLastLine: false,
+-      wordWrap: 'on',
+-      lineNumbers: 'on',
+-      renderLineHighlight: 'gutter',
+-      selectOnLineNumbers: true,
+-      automaticLayout: true,
+-    })
+   }
+ 
+   const runCode = async () => {
+@@ -349,23 +365,7 @@ const CodeEditorComponent = ({ sessionId }) => {
+             language={language}
+             theme="vs-light"
+             onMount={handleEditorDidMount}
+-            options={{
+-              fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
+-              fontSize: 14,
+-              lineHeight: 1.6,
+-              fontLigatures: true,
+-              cursorBlinking: 'smooth',
+-              cursorSmoothCaretAnimation: true,
+-              smoothScrolling: true,
+-              minimap: { enabled: false },
+-              scrollBeyondLastLine: false,
+-              wordWrap: 'on',
+-              lineNumbers: 'on',
+-              renderLineHighlight: 'gutter',
+-              selectOnLineNumbers: true,
+-              automaticLayout: true,
+-              padding: { top: 16, bottom: 16 },
+-            }}
++            options={EDITOR_OPTIONS}
+           />
+         </div>
+ 
+diff --git a/client/src/components/Whiteboard.jsx b/client/src/components/Whiteboard.jsx
+index 274cbcb9..b57f15f0 100644
+--- a/client/src/components/Whiteboard.jsx
++++ b/client/src/components/Whiteboard.jsx
+@@ -17,7 +17,9 @@ const WhiteboardComponent = ({ sessionId }) => {
+   const [isLoading, setIsLoading] = useState(true)
+   const [connectionStatus, setConnectionStatus] = useState('connecting')
+   const isUpdatingFromYjs = useRef(false)
+-  const lastUpdateTime = useRef(0)
++  const lastSceneVersion = useRef(-1)
++  const yjsTimeoutRef = useRef(null)
++  const saveTimeoutRef = useRef(null)
+ 
+   useEffect(() => {
+     // Initialize Yjs document and WebSocket provider
+@@ -69,8 +71,8 @@ const WhiteboardComponent = ({ sessionId }) => {
+ 
+     return () => {
+       clearTimeout(connectionTimeout)
+-      clearTimeout(window.whiteboardSaveTimeout)
+-      clearTimeout(window.whiteboardYjsTimeout)
++      clearTimeout(saveTimeoutRef.current)
++      clearTimeout(yjsTimeoutRef.current)
+       
+       // Save current state immediately before unmounting
+       if (excalidrawAPI) {
+@@ -159,7 +161,6 @@ const WhiteboardComponent = ({ sessionId }) => {
+     // Observer for remote changes
+     const handleElementsChange = (event) => {
+       const elements = yElements.toArray()
+-      console.log('Yjs elements changed:', elements.length, 'origin:', event.origin)
+       
+       // Prevent infinite loops by using a flag
+       if (isUpdatingFromYjs.current) {
+@@ -224,21 +225,21 @@ const WhiteboardComponent = ({ sessionId }) => {
+     const ydoc = ydocRef.current
+     const yElements = ydoc.getArray('elements')
+ 
+-    // Throttle updates to prevent excessive calls
+-    const now = Date.now()
+-    if (now - lastUpdateTime.current < 50) { // 50ms throttle
++    // Excalidraw also fires onChange for appState-only changes (selection, zoom,
++    // scroll, pointer). Only element edits bump an element's version, so skip
++    // everything else instead of re-serialising the whole scene each time.
++    const sceneVersion = elements.reduce((sum, element) => sum + element.version, 0)
++    if (sceneVersion === lastSceneVersion.current) {
+       return
+     }
+-    lastUpdateTime.current = now
++    lastSceneVersion.current = sceneVersion
+ 
+-    console.log('Local change detected:', elements.length, 'elements')
++    // Trailing debounce: always syncs the latest state (a leading throttle drops
++    // the final change of a burst) and writes localStorage once per burst
++    clearTimeout(yjsTimeoutRef.current)
++    yjsTimeoutRef.current = setTimeout(() => {
++      localStorage.setItem(`whiteboard-${sessionId}`, JSON.stringify({ elements, appState, timestamp: Date.now() }))
+ 
+-    // Save to localStorage immediately for persistence
+-    localStorage.setItem(`whiteboard-${sessionId}`, JSON.stringify({ elements, appState, timestamp: Date.now() }))
+-
+-    // Update Yjs with local changes (debounced to prevent rapid updates)
+-    clearTimeout(window.whiteboardYjsTimeout)
+-    window.whiteboardYjsTimeout = setTimeout(() => {
+       if (!isUpdatingFromYjs.current) {
+         ydoc.transact(() => {
+           yElements.delete(0, yElements.length)
+@@ -260,8 +261,8 @@ const WhiteboardComponent = ({ sessionId }) => {
+       }
+     }
+ 
+-    clearTimeout(window.whiteboardSaveTimeout)
+-    window.whiteboardSaveTimeout = setTimeout(saveSessionData, 1000)
++    clearTimeout(saveTimeoutRef.current)
++    saveTimeoutRef.current = setTimeout(saveSessionData, 1000)
+   }
+ 
+   if (isLoading) {
+-- 
+2.43.0
+
