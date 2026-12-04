@@ -8,13 +8,35 @@ import { Play, Square, FileText, Settings } from 'lucide-react'
 import { toast } from 'sonner'
 import config from '@/config'
 
+// Defined once so the Editor doesn't re-apply options on every render
+const EDITOR_OPTIONS = {
+  fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
+  fontSize: 14,
+  lineHeight: 1.6,
+  fontLigatures: true,
+  cursorBlinking: 'smooth',
+  cursorSmoothCaretAnimation: true,
+  smoothScrolling: true,
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  wordWrap: 'on',
+  lineNumbers: 'on',
+  renderLineHighlight: 'gutter',
+  selectOnLineNumbers: true,
+  automaticLayout: true,
+  padding: { top: 16, bottom: 16 },
+}
+
 const CodeEditorComponent = ({ sessionId }) => {
   const editorRef = useRef(null)
   const ydocRef = useRef(null)
   const providerRef = useRef(null)
   const bindingRef = useRef(null)
+  const saveTimeoutRef = useRef(null)
+  const changeListenerRef = useRef(null)
   const [isLoading, setIsLoading] = useState(true)
   const [language, setLanguage] = useState('javascript')
+  const languageRef = useRef(language)
   const [isRunning, setIsRunning] = useState(false)
   const [output, setOutput] = useState('')
 
@@ -26,6 +48,12 @@ const CodeEditorComponent = ({ sessionId }) => {
     { value: 'go', label: 'Go' },
     { value: 'rust', label: 'Rust' },
   ]
+
+  // The Monaco change handler is registered once on mount, so it must read the
+  // current language from a ref instead of the stale value it closed over
+  useEffect(() => {
+    languageRef.current = language
+  }, [language])
 
   useEffect(() => {
     // Initialize Yjs document and WebSocket provider
@@ -71,6 +99,11 @@ const CodeEditorComponent = ({ sessionId }) => {
     })
 
     return () => {
+      clearTimeout(saveTimeoutRef.current)
+      if (changeListenerRef.current) {
+        changeListenerRef.current.dispose()
+        changeListenerRef.current = null
+      }
       if (bindingRef.current) {
         bindingRef.current.destroy()
       }
@@ -140,8 +173,9 @@ const CodeEditorComponent = ({ sessionId }) => {
       )
 
       // Auto-save code changes
-      editor.onDidChangeModelContent(() => {
+      changeListenerRef.current = editor.onDidChangeModelContent(() => {
         const content = editor.getValue()
+        const language = languageRef.current
         
         // Save to localStorage immediately for persistence
         localStorage.setItem(`code-${sessionId}`, JSON.stringify({ 
@@ -163,30 +197,12 @@ const CodeEditorComponent = ({ sessionId }) => {
         }
 
         // Debounce server saves
-        clearTimeout(window.codeSaveTimeout)
-        window.codeSaveTimeout = setTimeout(saveCodeData, 2000)
+        clearTimeout(saveTimeoutRef.current)
+        saveTimeoutRef.current = setTimeout(saveCodeData, 2000)
       })
 
       loadSessionData()
     }
-
-    // Configure editor options
-    editor.updateOptions({
-      fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
-      fontSize: 14,
-      lineHeight: 1.6,
-      fontLigatures: true,
-      cursorBlinking: 'smooth',
-      cursorSmoothCaretAnimation: true,
-      smoothScrolling: true,
-      minimap: { enabled: false },
-      scrollBeyondLastLine: false,
-      wordWrap: 'on',
-      lineNumbers: 'on',
-      renderLineHighlight: 'gutter',
-      selectOnLineNumbers: true,
-      automaticLayout: true,
-    })
   }
 
   const runCode = async () => {
@@ -349,23 +365,7 @@ const CodeEditorComponent = ({ sessionId }) => {
             language={language}
             theme="vs-light"
             onMount={handleEditorDidMount}
-            options={{
-              fontFamily: 'JetBrains Mono, SF Mono, Monaco, Inconsolata, Roboto Mono, Consolas, Courier New, monospace',
-              fontSize: 14,
-              lineHeight: 1.6,
-              fontLigatures: true,
-              cursorBlinking: 'smooth',
-              cursorSmoothCaretAnimation: true,
-              smoothScrolling: true,
-              minimap: { enabled: false },
-              scrollBeyondLastLine: false,
-              wordWrap: 'on',
-              lineNumbers: 'on',
-              renderLineHighlight: 'gutter',
-              selectOnLineNumbers: true,
-              automaticLayout: true,
-              padding: { top: 16, bottom: 16 },
-            }}
+            options={EDITOR_OPTIONS}
           />
         </div>
 

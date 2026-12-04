@@ -126,12 +126,12 @@ Copy `server/env.example` to `server/.env` and configure:
 PORT=8000
 NODE_ENV=development
 
-# Supabase Client Configuration
+# Supabase (server-side only - never expose the service_role key to the client)
 SUPABASE_URL=your-url
-SUPABASE_ANON_KEY= your-key
+SUPABASE_SERVICE_KEY=your-service-role-key
 
-# Security
-CORS_ORIGIN=http://localhost:3000
+# Security (comma-separated list of allowed browser origins)
+CORS_ORIGINS=http://localhost:3000
 ```
 
 **Client Configuration:**

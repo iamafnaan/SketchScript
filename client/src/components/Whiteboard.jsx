@@ -17,7 +17,9 @@ const WhiteboardComponent = ({ sessionId }) => {
   const [isLoading, setIsLoading] = useState(true)
   const [connectionStatus, setConnectionStatus] = useState('connecting')
   const isUpdatingFromYjs = useRef(false)
-  const lastUpdateTime = useRef(0)
+  const lastSceneVersion = useRef(-1)
+  const yjsTimeoutRef = useRef(null)
+  const saveTimeoutRef = useRef(null)
 
   useEffect(() => {
     // Initialize Yjs document and WebSocket provider
@@ -69,8 +71,8 @@ const WhiteboardComponent = ({ sessionId }) => {
 
     return () => {
       clearTimeout(connectionTimeout)
-      clearTimeout(window.whiteboardSaveTimeout)
-      clearTimeout(window.whiteboardYjsTimeout)
+      clearTimeout(saveTimeoutRef.current)
+      clearTimeout(yjsTimeoutRef.current)
       
       // Save current state immediately before unmounting
       if (excalidrawAPI) {
@@ -159,7 +161,6 @@ const WhiteboardComponent = ({ sessionId }) => {
     // Observer for remote changes
     const handleElementsChange = (event) => {
       const elements = yElements.toArray()
-      console.log('Yjs elements changed:', elements.length, 'origin:', event.origin)
       
       // Prevent infinite loops by using a flag
       if (isUpdatingFromYjs.current) {
@@ -224,21 +225,21 @@ const WhiteboardComponent = ({ sessionId }) => {
     const ydoc = ydocRef.current
     const yElements = ydoc.getArray('elements')
 
-    // Throttle updates to prevent excessive calls
-    const now = Date.now()
-    if (now - lastUpdateTime.current < 50) { // 50ms throttle
+    // Excalidraw also fires onChange for appState-only changes (selection, zoom,
+    // scroll, pointer). Only element edits bump an element's version, so skip
+    // everything else instead of re-serialising the whole scene each time.
+    const sceneVersion = elements.reduce((sum, element) => sum + element.version, 0)
+    if (sceneVersion === lastSceneVersion.current) {
       return
     }
-    lastUpdateTime.current = now
+    lastSceneVersion.current = sceneVersion
 
-    console.log('Local change detected:', elements.length, 'elements')
+    // Trailing debounce: always syncs the latest state (a leading throttle drops
+    // the final change of a burst) and writes localStorage once per burst
+    clearTimeout(yjsTimeoutRef.current)
+    yjsTimeoutRef.current = setTimeout(() => {
+      localStorage.setItem(`whiteboard-${sessionId}`, JSON.stringify({ elements, appState, timestamp: Date.now() }))
 
-    // Save to localStorage immediately for persistence
-    localStorage.setItem(`whiteboard-${sessionId}`, JSON.stringify({ elements, appState, timestamp: Date.now() }))
-
-    // Update Yjs with local changes (debounced to prevent rapid updates)
-    clearTimeout(window.whiteboardYjsTimeout)
-    window.whiteboardYjsTimeout = setTimeout(() => {
       if (!isUpdatingFromYjs.current) {
         ydoc.transact(() => {
           yElements.delete(0, yElements.length)
@@ -260,8 +261,8 @@ const WhiteboardComponent = ({ sessionId }) => {
       }
     }
 
-    clearTimeout(window.whiteboardSaveTimeout)
-    window.whiteboardSaveTimeout = setTimeout(saveSessionData, 1000)
+    clearTimeout(saveTimeoutRef.current)
+    saveTimeoutRef.current = setTimeout(saveSessionData, 1000)
   }
 
   if (isLoading) {

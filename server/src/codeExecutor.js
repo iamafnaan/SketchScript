@@ -1,50 +1,64 @@
 const Docker = require('dockerode')
-const fs = require('fs')
-const path = require('path')
-const { v4: uuidv4 } = require('uuid')
 const tar = require('tar-stream')
-const { Readable } = require('stream')
+const { Writable } = require('stream')
 
 const docker = new Docker()
 
-// Language configurations (ARM64 compatible)
+// Hard caps so a single run (or a burst of runs) can't exhaust the host
+const MAX_OUTPUT_BYTES = 64 * 1024
+const MAX_CONCURRENT_EXECUTIONS = parseInt(process.env.MAX_CONCURRENT_EXECUTIONS, 10) || 3
+let runningExecutions = 0
+
+// Language configurations (ARM64 compatible).
+// Containers run with NetworkMode 'none', so toolchains must be baked into the image
+// (no `apk add` at run time).
 const languageConfigs = {
   javascript: {
     image: 'node:18-alpine',
     command: ['node'],
     filename: 'code.js',
-    timeout: 30000
+    timeout: 30000,
+    memory: 256
   },
   python: {
     image: 'python:3.11-alpine',
     command: ['python'],
     filename: 'code.py',
-    timeout: 30000
+    timeout: 30000,
+    memory: 256
   },
   java: {
     image: 'amazoncorretto:11-alpine',
     command: ['sh', '-c', 'javac Main.java && java Main'],
     filename: 'Main.java',
-    timeout: 45000
+    timeout: 45000,
+    memory: 512
   },
   cpp: {
-    image: 'alpine:latest',
-    command: ['sh', '-c', 'apk add --no-cache g++ && g++ -o main code.cpp && ./main'],
+    image: 'gcc:13',
+    command: ['sh', '-c', 'g++ -o main code.cpp && ./main'],
     filename: 'code.cpp',
-    timeout: 60000
+    timeout: 60000,
+    memory: 512
   },
   go: {
     image: 'golang:1.21-alpine',
     command: ['go', 'run'],
     filename: 'main.go',
-    timeout: 30000
+    timeout: 30000,
+    memory: 512
   },
   rust: {
-    image: 'alpine:latest',
-    command: ['sh', '-c', 'apk add --no-cache rust cargo && rustc main.rs && ./main'],
+    image: 'rust:1-alpine',
+    command: ['sh', '-c', 'rustc main.rs && ./main'],
     filename: 'main.rs',
-    timeout: 90000
+    timeout: 90000,
+    memory: 512
   }
+}
+
+function hasLanguage(language) {
+  return Object.prototype.hasOwnProperty.call(languageConfigs, language)
 }
 
 // Create a tar stream with the code file
@@ -55,84 +69,99 @@ function createTarStream(filename, code) {
   return pack
 }
 
+// Writable that keeps at most `limit` bytes and remembers whether it truncated
+function createCollector(limit) {
+  const chunks = []
+  let size = 0
+  let truncated = false
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      const room = limit - size
+      if (room > 0) {
+        const slice = chunk.length > room ? chunk.subarray(0, room) : chunk
+        chunks.push(slice)
+        size += slice.length
+        if (slice.length < chunk.length) truncated = true
+      } else {
+        truncated = true
+      }
+      callback()
+    }
+  })
+  stream.getText = () =>
+    Buffer.concat(chunks).toString('utf8').trim() + (truncated ? '\n[output truncated]' : '')
+  return stream
+}
+
 // Execute code in Docker container
 async function executeCode(code, language) {
-  const config = languageConfigs[language]
-  if (!config) {
+  if (!hasLanguage(language)) {
     throw new Error(`Unsupported language: ${language}`)
   }
 
+  if (runningExecutions >= MAX_CONCURRENT_EXECUTIONS) {
+    const busy = new Error('Code executor is busy, please try again shortly')
+    busy.status = 429
+    throw busy
+  }
+
+  const config = languageConfigs[language]
   const startTime = Date.now()
-  let output = ''
-  let error = ''
-  let executionTime = 0
+  let container = null
+  runningExecutions++
 
   try {
-    // Create tar stream with code
     const tarStream = createTarStream(config.filename, code)
+    const memoryBytes = config.memory * 1024 * 1024
 
-    // Create container with simpler configuration
-    const container = await docker.createContainer({
+    // Sandbox limits must live under HostConfig - the Docker API ignores them at the top level.
+    container = await docker.createContainer({
       Image: config.image,
       Cmd: [...config.command, config.filename],
       WorkingDir: '/workspace',
       AttachStdout: true,
       AttachStderr: true,
-      NetworkMode: 'none',
-      Memory: 128 * 1024 * 1024,
-      AutoRemove: true,
+      HostConfig: {
+        NetworkMode: 'none',
+        Memory: memoryBytes,
+        MemorySwap: memoryBytes, // no swap
+        NanoCpus: 1e9, // 1 CPU
+        PidsLimit: 128, // fork-bomb guard
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges'],
+        AutoRemove: true
+      }
     })
 
-    // Put code file into container
     await container.putArchive(tarStream, { path: '/workspace' })
 
-    // Start container and get stream
     const stream = await container.attach({
       stream: true,
       stdout: true,
-      stderr: true,
-      logs: true
+      stderr: true
     })
 
+    const stdout = createCollector(MAX_OUTPUT_BYTES)
+    const stderr = createCollector(MAX_OUTPUT_BYTES)
+    // Properly demultiplexes Docker's framed stream (frames can span or share chunks)
+    container.modem.demuxStream(stream, stdout, stderr)
+
+    // Register the wait before start so the exit code isn't lost to AutoRemove
+    const waitPromise = container.wait({ condition: 'next-exit' }).catch(() => null)
     await container.start()
 
-    // Collect output with proper parsing
-    return new Promise((resolve, reject) => {
-      const chunks = []
-      const errorChunks = []
+    return await new Promise((resolve) => {
+      let settled = false
+      const finish = (result) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(result)
+      }
 
-      stream.on('data', (chunk) => {
-        // Docker stream format: first 8 bytes are header
-        if (chunk.length > 8) {
-          const header = chunk.readUInt8(0)
-          const payload = chunk.slice(8)
-          
-          if (header === 1) { // stdout
-            chunks.push(payload)
-          } else if (header === 2) { // stderr
-            errorChunks.push(payload)
-          }
-        }
-      })
-
-      stream.on('end', () => {
-        executionTime = Date.now() - startTime
-        output = Buffer.concat(chunks).toString('utf8').trim()
-        error = Buffer.concat(errorChunks).toString('utf8').trim()
-
-        resolve({
-          success: !error || error.length === 0,
-          output: output || 'Code executed successfully',
-          error: error || null,
-          executionTime,
-          language,
-          exitCode: 0
-        })
-      })
-
-      // Timeout handling
-      setTimeout(() => {
-        resolve({
+      const timer = setTimeout(async () => {
+        await container.kill().catch(() => {})
+        finish({
           success: false,
           output: null,
           error: 'Execution timeout',
@@ -141,19 +170,51 @@ async function executeCode(code, language) {
           exitCode: -1
         })
       }, config.timeout)
-    })
 
+      stream.on('end', async () => {
+        const waitResult = await waitPromise
+        const exitCode = waitResult && typeof waitResult.StatusCode === 'number' ? waitResult.StatusCode : null
+        const out = stdout.getText()
+        const err = stderr.getText()
+        const success = exitCode === null ? !err : exitCode === 0
+
+        finish({
+          success,
+          output: success ? [out, err].filter(Boolean).join('\n') || 'Code executed successfully' : out || null,
+          error: success ? null : err || `Process exited with code ${exitCode}`,
+          executionTime: Date.now() - startTime,
+          language,
+          exitCode: exitCode === null ? 0 : exitCode
+        })
+      })
+
+      stream.on('error', (streamError) => {
+        finish({
+          success: false,
+          output: null,
+          error: streamError.message,
+          executionTime: Date.now() - startTime,
+          language,
+          exitCode: -1
+        })
+      })
+    })
   } catch (err) {
-    executionTime = Date.now() - startTime
-    
+    // A container that was created but never started is not removed by AutoRemove
+    if (container) {
+      container.remove({ force: true }).catch(() => {})
+    }
+
     return {
       success: false,
       output: null,
       error: err.message,
-      executionTime,
+      executionTime: Date.now() - startTime,
       language,
       exitCode: -1
     }
+  } finally {
+    runningExecutions--
   }
 }
 
@@ -220,9 +281,10 @@ async function initialize() {
 
 module.exports = {
   executeCode,
+  hasLanguage,
   initialize,
   pullImages,
   checkDockerAvailability,
   getSupportedLanguages,
   languageConfigs
-} 
+}
