@@ -7,12 +7,17 @@ services:
       context: ./server/docker/code-executor
       dockerfile: Dockerfile
     ports:
-      - "3001:3001"
+      # Bind to loopback only; don't expose the executor on every interface
+      - "127.0.0.1:3001:3001"
     volumes:
+      # WARNING: access to the Docker socket is equivalent to root on the host.
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - sketchscript_network
-    privileged: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 # Removed PostgreSQL service - now using Supabase
 # postgres:
