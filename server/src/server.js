@@ -11,6 +11,7 @@ const { setupWSConnection } = require('y-websocket/bin/utils')
 const db = require('./supabase')
 const codeExecutor = require('./codeExecutor')
 const sessionManager = require('./sessionManager')
+const { parseWsPath, isAllowedOrigin } = require('./wsGuards')
 
 const app = express()
 const server = http.createServer(app)
@@ -34,7 +35,10 @@ app.use(express.json())
 
 // WebSocket Server for Yjs collaboration
 const wss = new WebSocket.Server({ 
-  server
+  server,
+  maxPayload: 10 * 1024 * 1024,
+  // Reject cross-site WebSocket hijacking (CORS does not cover WebSockets)
+  verifyClient: ({ origin, req }) => isAllowedOrigin(origin, req.headers.host, corsOrigins)
 })
 
 // Use centralized session manager
@@ -46,15 +50,17 @@ wss.on('connection', (ws, req) => {
   const url = req.url
   console.log('New Yjs WebSocket connection established:', url)
   
-  // Extract session ID from URL path
-  const pathMatch = url.match(/\/(whiteboard|code)-(.+)/)
-  if (!pathMatch) {
+  // Only accept exactly /whiteboard-<uuid> or /code-<uuid>. y-websocket uses the
+  // raw URL path as the document name, so a loose match would let a client
+  // create arbitrary documents in server memory.
+  const parsed = parseWsPath(url)
+  if (!parsed) {
     console.error('Invalid WebSocket path:', url)
     ws.close(1008, 'Invalid path')
     return
   }
   
-  const [, mode, sessionId] = pathMatch
+  const { mode, sessionId } = parsed
   
   // Validate session exists
   if (!sessionManager.isValidSession(sessionId)) {
@@ -119,18 +125,8 @@ app.get('/api/sessions/:sessionId', async (req, res) => {
         return res.status(404).json({ error: 'Session not found' })
       }
       
-      // Recreate session from database
-      sessionManager.createSession(dbSession.host_id)
-      // Update with correct session ID (since createSession generates new ID)
-      sessionManager.activeSessions.delete(sessionManager.activeSessions.keys().next().value)
-      sessionManager.activeSessions.set(sessionId, {
-        id: sessionId,
-        hostId: dbSession.host_id,
-        createdAt: new Date(dbSession.created_at),
-        participants: new Set(),
-        lastActivity: new Date()
-      })
-      session = sessionManager.getSession(sessionId)
+      // Recreate session from database under its original ID
+      session = sessionManager.restoreSession(sessionId, dbSession.host_id, dbSession.created_at)
     }
     
     res.json({
@@ -146,13 +142,32 @@ app.get('/api/sessions/:sessionId', async (req, res) => {
 
 // Execute code
 app.post('/api/execute', async (req, res) => {
+  const { code, language, sessionId } = req.body || {}
+
   try {
-    const { code, language, sessionId } = req.body
-    
-    if (!code || !language) {
+    if (typeof code !== 'string' || typeof language !== 'string' || !code || !language) {
       return res.status(400).json({ 
         success: false,
         error: 'Code and language are required',
+        output: null,
+        executionTime: 0
+      })
+    }
+
+    if (!codeExecutor.hasLanguage(language)) {
+      return res.status(400).json({
+        success: false,
+        error: `Unsupported language: ${language}`,
+        output: null,
+        executionTime: 0
+      })
+    }
+
+    // Only run code on behalf of an existing session
+    if (typeof sessionId !== 'string' || !sessionManager.isValidSession(sessionId)) {
+      return res.status(404).json({
+        success: false,
+        error: 'Session not found',
         output: null,
         executionTime: 0
       })
@@ -167,7 +182,7 @@ app.post('/api/execute', async (req, res) => {
     res.json(result)
   } catch (error) {
     console.error('Error executing code:', error)
-    res.status(500).json({ 
+    res.status(error.status || 500).json({ 
       success: false,
       error: 'Failed to execute code: ' + error.message,
       output: null,
@@ -188,9 +203,17 @@ app.get('/api/sessions/:sessionId/participants', (req, res) => {
   res.json(sessionManager.getParticipants(sessionId))
 })
 
+// Only these keys may be read/written through the session data endpoints
+// (an arbitrary :type such as __proto__ would otherwise reach the data store)
+const SESSION_DATA_TYPES = new Set(['whiteboard', 'code', 'output'])
+
 // Get session data (whiteboard/code)
 app.get('/api/sessions/:sessionId/data/:type', (req, res) => {
   const { sessionId, type } = req.params
+
+  if (!SESSION_DATA_TYPES.has(type)) {
+    return res.status(400).json({ error: 'Invalid data type' })
+  }
   
   if (!sessionManager.isValidSession(sessionId)) {
     return res.status(404).json({ error: 'Session not found' })
@@ -204,6 +227,10 @@ app.get('/api/sessions/:sessionId/data/:type', (req, res) => {
 app.post('/api/sessions/:sessionId/data/:type', (req, res) => {
   const { sessionId, type } = req.params
   const data = req.body
+
+  if (!SESSION_DATA_TYPES.has(type)) {
+    return res.status(400).json({ error: 'Invalid data type' })
+  }
   
   if (!sessionManager.isValidSession(sessionId)) {
     return res.status(404).json({ error: 'Session not found' })
