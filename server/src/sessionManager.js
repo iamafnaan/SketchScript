@@ -33,6 +33,32 @@ class SessionManager {
     return { sessionId, hostId: actualHostId }
   }
 
+  // Rehydrate a session that exists in the database but not in memory,
+  // keeping its original ID (createSession always generates a new one)
+  restoreSession(sessionId, hostId, createdAt = null) {
+    const existing = this.activeSessions.get(sessionId)
+    if (existing) return existing
+
+    const session = {
+      id: sessionId,
+      hostId,
+      createdAt: createdAt ? new Date(createdAt) : new Date(),
+      participants: new Set(),
+      whiteboardData: null,
+      codeData: null,
+      lastActivity: new Date()
+    }
+
+    this.activeSessions.set(sessionId, session)
+    this.sessionData.set(sessionId, {
+      whiteboard: { elements: [], appState: {} },
+      code: { content: '', language: 'javascript' },
+      output: { result: '', error: null, success: true }
+    })
+
+    return session
+  }
+
   // Get session details
   getSession(sessionId) {
     return this.activeSessions.get(sessionId)
