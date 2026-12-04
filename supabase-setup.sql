@@ -98,30 +98,21 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Optional: Enable Row Level Security (RLS) for better security
--- Uncomment these if you plan to add user authentication later
+-- Row Level Security
+-- The SketchScript backend connects with the service_role key, which bypasses RLS.
+-- With RLS enabled and no policies, the anon and authenticated roles (i.e. anyone
+-- holding the public anon key) get no access through the Supabase Data API.
+-- Add explicit policies here only if you later let browsers query Supabase directly.
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE session_participants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE code_executions ENABLE ROW LEVEL SECURITY;
 
--- ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
--- ALTER TABLE session_participants ENABLE ROW LEVEL SECURITY;
--- ALTER TABLE code_executions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sessions, session_participants, code_executions FROM anon, authenticated;
+REVOKE ALL ON SEQUENCE session_participants_id_seq, code_executions_id_seq FROM anon, authenticated;
 
--- Example RLS policies (uncomment when adding auth)
--- CREATE POLICY "Users can view sessions they participate in" 
--- ON sessions FOR SELECT 
--- USING (auth.uid() = host_id OR id IN (
---   SELECT session_id FROM session_participants WHERE user_id = auth.uid()::text
--- ));
-
--- CREATE POLICY "Users can update their own sessions"
--- ON sessions FOR UPDATE
--- USING (auth.uid() = host_id);
-
--- Grant permissions for anon users (for now, since no auth system)
--- In production, you'd want to restrict these based on authentication
-GRANT ALL ON sessions TO anon;
-GRANT ALL ON session_participants TO anon;
-GRANT ALL ON code_executions TO anon;
-GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO anon;
+-- Maintenance functions are not meant to be callable through the public RPC endpoint
+REVOKE EXECUTE ON FUNCTION cleanup_old_sessions(INTEGER), cleanup_inactive_participants(INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION cleanup_old_sessions(INTEGER), cleanup_inactive_participants(INTEGER) TO service_role;
 
 -- Insert test data (optional)
 -- INSERT INTO sessions (id, host_id, name) VALUES 
